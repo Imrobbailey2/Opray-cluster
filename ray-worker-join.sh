@@ -1,20 +1,33 @@
 #!/bin/bash
 # ==============================================================
-# Opray Cluster - Worker join for systemd (ray-worker.service)
-#   ExecStart=/home/<user>/ray-cluster/ray-worker-join.sh
-# Finds the head by DNS name and this node's own LAN IP at start
-# time, so DHCP changes on either side need no edit.
-# Override with RAY_HEAD_HOST=... in the unit if the head moves.
+# Opray Cluster - Worker join (the ONLY way a worker starts Ray)
+# Run by ray-worker.service:
+#   ExecStart=$HOME/scripts/ray-worker-join.sh
+# Reads the head from ~/.opray.env (OPRAY_HEAD_HOST) and resolves it,
+# plus this node's own LAN IP, on every start, so DHCP changes on
+# either side need no edit. LAN only: Tailscale addresses are never used.
+# Pause/resume = `systemctl stop|start ray-worker` (see opray-agent.ps1).
 # ==============================================================
 set -euo pipefail
 
-HEAD_HOST="${RAY_HEAD_HOST:-IF-CALS-J3XGWM3.ad.ufl.edu}"
+CONFIG="$HOME/.opray.env"
+# shellcheck source=/dev/null
+[[ -f "$CONFIG" ]] && source "$CONFIG"
+
+HEAD_HOST="${RAY_HEAD_HOST:-${OPRAY_HEAD_HOST:-}}"
+HEAD_PORT="${OPRAY_HEAD_PORT:-6379}"
+if [[ -z "$HEAD_HOST" ]]; then
+    echo "ray-worker-join: no head configured. Set OPRAY_HEAD_HOST in $CONFIG (see opray.env.example)." >&2
+    exit 1
+fi
+
 export RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
 export RAY_USAGE_STATS_ENABLED=0
 
-# DNS can also return link-local (169.254/fe80) records; Ray needs the 10.x LAN address.
+# A literal 10.x IP passes through getent unchanged; DNS names can also
+# return link-local (169.254/fe80) records, which Ray can't use: keep 10.x.
 HEAD_IP=$(getent ahostsv4 "$HEAD_HOST" | awk '$1 ~ /^10\./ {print $1; exit}')
-# LAN only: take the 10.x source address, never the Tailscale 100.x one.
+# This node's LAN address (10.x), skipping WSL's 10.255.x loopback.
 WORKER_IP=$(ip -4 -o addr show scope global | awk '{split($4,a,"/"); if (a[1] ~ /^10\./ && a[1] !~ /^10\.255\./) {print a[1]; exit}}')
 
 if [[ -z "$HEAD_IP" || -z "$WORKER_IP" ]]; then
@@ -22,11 +35,12 @@ if [[ -z "$HEAD_IP" || -z "$WORKER_IP" ]]; then
     exit 1   # systemd Restart= retries
 fi
 
-echo "ray-worker-join: head $HEAD_HOST ($HEAD_IP:6379), this node $WORKER_IP"
+echo "ray-worker-join: head $HEAD_HOST ($HEAD_IP:$HEAD_PORT), this node $WORKER_IP"
 
+# shellcheck source=/dev/null
 source "$HOME/venvs/ray/bin/activate"
 exec ray start \
-  --address="$HEAD_IP:6379" \
+  --address="$HEAD_IP:$HEAD_PORT" \
   --node-ip-address="$WORKER_IP" \
   --node-manager-port=20001 \
   --object-manager-port=10002 \

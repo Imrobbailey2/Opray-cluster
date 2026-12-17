@@ -2,18 +2,16 @@
 # Opray Cluster - Worker Resume Script
 # Triggered by Windows Winlogon Event ID 7002
 # (user session disconnect: lock screen or sign out)
-# Resumes Ray cluster membership after user pauses it.
+# Removes the pause flag; opray-agent.ps1 then restarts ray-worker.
 # ==============================================================
 
-$logFile = "C:\ProgramData\Opray-cluster\resume.log"
+$dataDir = "C:\ProgramData\Opray-cluster"
+$logFile = Join-Path $dataDir "resume.log"
+$flag    = Join-Path $dataDir "paused"
 
-"$(Get-Date) -- Opray resume triggered (Winlogon Event 7002)" | Out-File -Append $logFile
+"$(Get-Date -Format s) -- Resume triggered (Winlogon Event 7002)" | Out-File -Append -Encoding utf8 $logFile
 
-# Wait for the session to fully disconnect before rejoining
-Start-Sleep -Seconds 10
-
-"$(Get-Date) -- Resuming Ray worker..." | Out-File -Append $logFile
-
-& wsl.exe -u robbailey -e bash -c "rm -f /tmp/ray-paused && ~/scripts/ray-worker-autostart.sh"
-
-"$(Get-Date) -- Ray worker resume complete" | Out-File -Append $logFile
+if (Test-Path $flag) {
+    Remove-Item $flag -Force
+    "$(Get-Date -Format s) -- Pause flag removed; agent will restart ray-worker" | Out-File -Append -Encoding utf8 $logFile
+}

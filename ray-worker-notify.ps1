@@ -53,7 +53,8 @@ $pauseBtn.Location = New-Object System.Drawing.Point(16, 142)
 $pauseBtn.Font     = New-Object System.Drawing.Font('Segoe UI', 9)
 $pauseBtn.Add_Click({
     $timer.Stop()
-    & wsl.exe -u robbailey -e bash -c 'touch /tmp/ray-paused && source ~/venvs/ray/bin/activate && ray stop --force 2>/dev/null || true'
+    # opray-agent.ps1 sees this flag and stops ray-worker within ~15s.
+    New-Item -ItemType File -Force -Path 'C:\ProgramData\Opray-cluster\paused' | Out-Null
     [System.Windows.Forms.MessageBox]::Show(
         "Cluster membership paused.`nIt will resume automatically when you lock or sign out.",
         'Opray Cluster',

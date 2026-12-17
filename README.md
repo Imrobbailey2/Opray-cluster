@@ -1,189 +1,172 @@
-# Ray Cluster
+# Opray Cluster
 
-Distributed GPU compute cluster for LLM inference, rendering, ML training, and computational imaging.
+Ray GPU cluster for LLM inference, rendering, ML training, and computational imaging.
+Windows 11 machines run Ray inside WSL2 Ubuntu with **mirrored networking**.
+
+- **LAN only.** Tailscale isn't used. No script installs it or uses a `100.x` address.
+- **Workers find the head by DNS name**, because DHCP moves LAN addresses around.
+- **Site details stay out of this public repo.** Each machine keeps the head's name in
+  `~/.opray.env` (see `opray.env.example`). The node list lives in `inventory.local.md`
+  (gitignored), shared privately. `check.sh` fails if host names or LAN addresses are committed.
 
 ---
 
-## Cluster Nodes
+## How it fits together
 
-Network: UF LAN only (10.242.22.0/23). **Tailscale is not used**: no script installs it or
-uses a `100.x` address, and LAN and Tailscale addresses must never be mixed.
-The head is found by DNS name, **`IF-CALS-J3XGWM3.ad.ufl.edu`**, because DHCP
-moves LAN IPs around (it changed every address in the cluster between Nov and Dec 2026).
+| Piece | Where | What it does |
+|---|---|---|
+| `ray-worker.service` | worker, WSL | **The only thing that starts Ray on a worker.** Runs `~/scripts/ray-worker-join.sh` |
+| `ray-worker-join.sh` | worker, WSL | Reads `~/.opray.env`, resolves the head and this node's 10.x IP, runs `ray start --block` |
+| `opray-head.service` | head, WSL | Runs `~/scripts/ray-head-start.sh` (installed by `install-head-service.sh`) |
+| `\Opray\OprayAgent` task | Windows, every node | Runs `opray-agent.ps1` as the distro owner at boot. Keeps one WSL session open so the distro (and systemd) stays up with nobody logged in. Applies pause/resume |
+| `\Opray\RayWorkerNotify` task | Windows, worker | At sign-in, shows a dialog with **Pause Membership**, which creates `C:\ProgramData\Opray-cluster\paused` |
+| `\Opray\RayWorkerResume` task | Windows, worker | On lock or sign-out, deletes that flag. The agent then restarts `ray-worker` |
 
-| Host | Role | GPU | VRAM | Status (Dec 2026) |
-|---|---|---|---|---|
-| IF-CALS-J3XGWM3 | Head + worker | RTX A4000 | 16GB | Running |
-| IF-CALS-JZL88V3 | Worker | RTX A4000 | 16GB | Needs re-pointing to head hostname |
-| IF-CALS-94Q1LY3 | Worker | RTX A1000 | 6GB | Not migrated |
-| IF-CALS-GX640W2 | Worker | GTX 1080 | ~8GB | Not migrated |
-| IF-CALS-6R4C3J4 | Worker | RTX (20GB) | 20GB | Not migrated; Z: drive must be mounted manually |
-| IF-CALS-0F009QE | Worker (Surface Studio 2) | Unknown | — | Not migrated |
-
-`firstfolk-v2` was the old head and is retired.
+Why the agent exists: WSL shuts a distro down once no WSL session is open, which kills
+systemd and Ray with it. Something has to hold a session open.
 
 ---
 
 ## Requirements
 
-- Windows 11 with WSL2 (Ubuntu 24.04 or newer)
-- NVIDIA GPU with CUDA 12.4 compatible driver (610.x or newer recommended)
-- Python 3.12.13 (installed automatically by provisioning script)
-- Machines on the same network segment or routable between segments
-- Machines must be domain-joined or on the same subnet
+- Windows 11 with WSL2 (Ubuntu 24.04 or newer), systemd enabled in WSL
+- NVIDIA GPU with a CUDA 12.4 compatible driver (610.x or newer recommended)
+- Python 3.12.13 and Ray 2.58.0 on every node (installed by the provisioning script)
+- Machines on the same LAN (10.x)
 
 ---
 
-## Adding a New Worker — Complete Process
+## Adding a worker
 
-> ⚠️ Every new worker machine requires **TWO** provisioning steps: a Windows-side step and a Linux-side step. Skipping the Windows step will cause the worker to repeatedly disconnect from the cluster due to firewall-blocked health checks.
+Two steps on every worker: Windows, then Linux. Do both signed in as the Windows account
+that owns the WSL distro.
 
-### Before You Begin — Download the Windows Script
-
-The Windows provisioning script must be run **before** WSL2 is configured, which means it must be downloaded directly. Run this in **PowerShell (Admin)** on the new worker machine:
+### Step 1: Windows (PowerShell as Administrator)
 
 ```powershell
 Invoke-WebRequest `
     -Uri "https://raw.githubusercontent.com/Imrobbailey2/Opray-cluster/main/provision-ray-worker-windows.ps1" `
     -OutFile "$env:USERPROFILE\provision-ray-worker-windows.ps1"
 
-.\provision-ray-worker-windows.ps1
-```
-
-This works on any Windows 11 machine with no prerequisites — no WSL2, no git, no existing setup required.
-
----
-
-### Step 1 — Windows Provisioning (PowerShell, run as Administrator)
-
-The script above handles this step automatically. It:
-
-- Configures WSL2 mirrored networking
-- Opens the required Ray ports in Windows Defender Firewall (all profiles)
-
-Without this step, the GCS health check from the head node will be blocked on port 20001 and the worker raylet will self-terminate after approximately 30–45 seconds.
-
-After the script completes, restart WSL2:
-
-```powershell
+& "$env:USERPROFILE\provision-ray-worker-windows.ps1"
 wsl --shutdown
 ```
 
-Then relaunch your Ubuntu terminal and verify networking:
+It sets insomnia power settings, defers Windows Update restarts, writes `.wslconfig`
+(mirrored networking, DNS tunneling), opens the Ray ports in the firewall (all profiles),
+and registers the three `\Opray\` tasks. It fetches its helper scripts from this repo if
+they aren't next to it. Re-running it is safe, and it removes the old `RayWorkerBoot` task.
+
+Then open Ubuntu and check:
 
 ```bash
-# Must return a 10.x.x.x LAN address — not 172.x.x.x or 169.254.x.x
-hostname -I
-ip route get 8.8.8.8 | awk '{print $7; exit}'
+hostname -I     # must include a 10.x LAN address, not 172.x or 169.254.x
+nvidia-smi      # if this segfaults, update the Windows NVIDIA driver to 610.x or newer
 ```
 
-Also verify your GPU is accessible:
-
-```bash
-nvidia-smi
-# If this segfaults, update your Windows NVIDIA driver to 610.x or newer before proceeding
-```
-
----
-
-### Step 2 — Linux Provisioning (WSL2 Ubuntu terminal)
-
-Clone this repo and run the provisioning script:
+### Step 2: Linux (WSL Ubuntu)
 
 ```bash
 git clone https://github.com/Imrobbailey2/Opray-cluster.git
-bash Opray-cluster/provision-ray-worker.sh      # head defaults to IF-CALS-J3XGWM3.ad.ufl.edu
+bash Opray-cluster/provision-ray-worker.sh <head-host>   # head's DNS name, or its 10.x IP
 ```
 
-It installs Python 3.12.13, Ray 2.58.0 and PyTorch into `~/venvs/ray`, copies
-`ray-worker-join.sh` to `~/scripts/`, and installs and enables `ray-worker.service`.
-It refuses to run on the head node.
+It saves the head to `~/.opray.env`, installs Python 3.12.13, Ray 2.58.0 and PyTorch into
+`~/venvs/ray`, copies `ray-worker-join.sh` to `~/scripts/`, and installs and enables
+`ray-worker.service`. It's idempotent, and it refuses to run on the head.
 
-The provisioning script is **idempotent** — safe to run multiple times on the same machine. It detects what is already installed and skips those steps. On a fresh machine expect 5–10 minutes for Python compilation.
-
----
-
-### Step 3 — Join the Cluster (systemd service)
-
-`ray-worker.service` runs `~/scripts/ray-worker-join.sh`, which resolves the head's name
-and this node's own 10.x address each time it starts, so the unit never holds an IP:
+### Step 3: Start it
 
 ```bash
 ray stop --force; rm -rf /tmp/ray
 sudo systemctl restart ray-worker
-journalctl -u ray-worker -n 20     # expect "ray-worker-join: head IF-CALS-J3XGWM3..."
+journalctl -u ray-worker -n 20       # expect "ray-worker-join: head <head-host> (10.x...)"
 ```
 
-**Workers set up before December 2026** (pinned IPs or Tailscale in their unit): `git pull`
-the repo and rerun `bash Opray-cluster/provision-ray-worker.sh`. It upgrades Ray to 2.58.0
-and rewrites the unit to use the join script. Then run the three commands above.
+Then on Windows, reboot, or start the agent now:
+`Start-ScheduledTask -TaskPath '\Opray\' -TaskName OprayAgent`.
 
-If the worker's DNS can't resolve `*.ad.ufl.edu` (see *WSL2 DNS resolution failure* below),
-pass the head's IP instead: `bash Opray-cluster/provision-ray-worker.sh <head 10.x IP>`.
-
-For a one-off manual join you can still run `RAY_HEAD_IP=<HEAD_IP> ~/scripts/ray-worker-start.sh`.
-
-The worker should appear in the dashboard within 30 seconds and remain connected. If it disconnects, verify the Windows firewall rules were applied in Step 1.
+**Workers set up before December 2026:** `git pull`, rerun both steps. That replaces the
+old boot task and the old unit (pinned IPs or Tailscale) with the ones above.
 
 ---
 
-## Head Node
+## Head node
 
-### Starting the Head Node (run once per WSL2 session)
+### One-time setup
 
-The head isn't a service, so it stops on reboot or `wsl --shutdown`. WSL also stops the
-distro once no WSL session is open, so start the head from a terminal that stays open:
+On the head, from the repo clone in WSL:
 
 ```bash
-~/scripts/ray-head-start.sh                    # activates ~/venvs/ray itself
-OPRAY_METRICS=1 ~/scripts/ray-head-start.sh    # also launch Prometheus + Grafana (needs sudo)
+bash install-head-service.sh        # installs ~/scripts/ray-head-start.sh + opray-head.service
 ```
 
-`~/scripts/ray-head-start.sh` is a copy of `ray-head-start.sh` from this repo. After pulling
-changes: `cp ray-head-start.sh ~/scripts/`.
+On Windows (Admin PowerShell, distro owner): `.\provision-ray-worker-windows.ps1 -Role Head`.
+That adds the agent, which keeps WSL running so the head survives sign-out and comes back
+after a reboot. The Pause/Resume tasks are worker-only.
+
+### Day to day
+
+```bash
+sudo systemctl start opray-head      # or: ~/scripts/ray-head-start.sh in a terminal that stays open
+source ~/venvs/ray/bin/activate && ray status
+OPRAY_METRICS=1 ~/scripts/ray-head-start.sh   # by hand, also starts Prometheus + Grafana (sudo)
+```
+
+Dashboard: `http://<head-host>:8265`. After pulling changes to `ray-head-start.sh`,
+rerun `bash install-head-service.sh`.
 
 ### MediaVault is separate
 
-J3XGWM3 also hosts **MediaVault**, an unrelated Ray workload. Opray and MediaVault share
-nothing:
+The head machine also hosts **MediaVault**, an unrelated Ray workload. Opray and MediaVault
+share nothing:
 
 | | Opray | MediaVault |
 |---|---|---|
 | Venv | `~/venvs/ray` | `~/ray-head/.venv` |
-| How it starts | `~/scripts/ray-head-start.sh` | `ray-head.service` (disabled) |
+| Service | `opray-head.service` | `ray-head.service` (disabled) |
 | In this repo | Yes | No |
 
 - Nothing in this repo reads, starts, stops or edits `ray-head.service` or `~/ray-head/`.
 - `ray-head-start.sh` refuses to run unless `ray` comes from `~/venvs/ray`, and refuses to start
   if port 6379 is already taken (for example by MediaVault), so the two heads can't collide.
-- `provision-ray-worker.sh` refuses to run on the head, so it can't overwrite J3XGWM3's own
-  `ray-worker.service`. That old Tailscale-era unit is **disabled on purpose**; leave it disabled.
+- `provision-ray-worker.sh` refuses to run on the head, so it can't overwrite the head's own
+  old `ray-worker.service`. That Tailscale-era unit is **disabled on purpose**; leave it disabled.
 
 ---
 
-## Dashboard
+## Development
 
-```
-http://IF-CALS-J3XGWM3.ad.ufl.edu:8265
-```
-
-The dashboard shows all connected nodes, GPU availability, VRAM usage, and job queue status.
+Run `bash check.sh` before committing. It runs `bash -n` and `shellcheck` on every script,
+parses the PowerShell files when `pwsh` is available, and fails if a host name, a LAN or
+Tailscale address, or another site detail is committed. GitHub Actions runs the same check
+on every push.
 
 ---
 
-## Known Issues and Fixes
+## Known issues and fixes
 
 ### Windows Firewall blocking health checks
-Ray's GCS server performs periodic health checks from the head node to each worker on port `20001`. If Windows Defender Firewall blocks this port on the worker, the worker raylet self-terminates after missing the configured number of health checks. This is resolved by `provision-ray-worker-windows.ps1`.
+The head health-checks each worker on port `20001`. If the firewall blocks it, the worker
+raylet self-terminates after 30 to 45 seconds. `provision-ray-worker-windows.ps1` opens it.
 
 ### WSL2 NAT vs mirrored networking
-If `hostname -I` returns a `172.x.x.x` address, WSL2 is in NAT mode. Workers in NAT mode register with an unreachable IP and immediately fail to receive health checks. Enable mirrored networking via the Windows provisioning script.
+If `hostname -I` shows only `172.x`, WSL2 is in NAT mode, and the worker registers with an
+unreachable IP. The Windows provisioning script turns on mirrored networking.
+
+### WSL shuts down when nobody is signed in
+WSL stops a distro once no session is open, and Ray goes with it. The `OprayAgent` task holds a
+session open. If a node drops out after sign-out, check that the task is running and read
+`C:\ProgramData\Opray-cluster\agent.log`.
 
 ### WSL2 cgroup memory monitor
-WSL2 does not expose cgroup memory information correctly. Ray's memory monitor logs warnings about negative memory values and can block the raylet's main thread long enough to fail health checks. This is resolved by setting `memory_monitor_refresh_ms` to `0` in the head node `--system-config`, which is already included in `ray-head-start.sh`. The setting propagates automatically to all workers.
+WSL2 reports cgroup memory wrongly, and Ray's memory monitor can block the raylet long enough
+to fail health checks. `ray-head-start.sh` sets `memory_monitor_refresh_ms` to `0` in
+`--system-config`, which propagates to all workers.
 
 ### EOL Ubuntu releases
-Ubuntu versions past end-of-life (e.g., Resolute) have their package repositories removed from `archive.ubuntu.com`. Running `apt-get update` will fail with "no longer has a Release file". The provisioning script does **not** fix this; point apt at the archive first, then rerun it:
+Past end-of-life, `apt-get update` fails with "no longer has a Release file". The provisioning
+script doesn't fix this. Point apt at the archive, then rerun it:
 
 ```bash
 sudo sed -i -E 's#(archive|security)\.ubuntu\.com#old-releases.ubuntu.com#g' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null
@@ -191,25 +174,27 @@ sudo apt-get update
 ```
 
 ### WSL2 DNS resolution failure
-Some WSL2 configurations fail to resolve hostnames (`Temporary failure resolving 'archive.ubuntu.com'`). The provisioning script does **not** change DNS. Don't fix this by pointing `/etc/resolv.conf` at public DNS such as `8.8.8.8`: public DNS can't resolve UF names like `IF-CALS-J3XGWM3.ad.ufl.edu`, so the worker would lose the head. Instead, enable `dnsTunneling=true` under `[wsl2]` in `%USERPROFILE%\.wslconfig` (the head uses it), run `wsl --shutdown`, and check:
+If names don't resolve, don't point `/etc/resolv.conf` at public DNS such as `8.8.8.8`: it can't
+resolve campus names, so the worker loses the head. Keep `dnsTunneling=true` in `.wslconfig`
+(the Windows script sets it), run `wsl --shutdown`, and check:
 
 ```bash
-getent ahostsv4 IF-CALS-J3XGWM3.ad.ufl.edu     # must print a 10.x address
+getent ahostsv4 <head-host>      # must print a 10.x address
 ```
 
-If it still returns nothing, provision with the head's 10.x IP instead of its name (see Step 3).
+If it still fails, put the head's 10.x IP in `~/.opray.env` instead of its name.
 
 ### Head IP changed (DHCP)
-LAN addresses aren't reserved. If workers can't connect, the head's IP has probably moved. Workers using `ray-worker-join.sh` pick up the new IP on their next restart (`sudo systemctl restart ray-worker`). DNS also returns link-local `169.254.x` / `fe80::` records for the head; the scripts filter those out and use only the 10.x address.
+LAN addresses aren't reserved. Workers re-resolve the head every time `ray-worker` starts:
+`sudo systemctl restart ray-worker`. DNS also returns link-local `169.254.x` and `fe80::`
+records; the scripts use only the 10.x address.
 
 ### Python version mismatch
-All nodes must run the **exact same Python patch version**. This cluster uses Python 3.12.13. The provisioning script installs this version via pyenv regardless of the system Python version.
-
-### Worker nodes joining and leaving
-Workers can join and leave the cluster at any time without affecting the head node or other workers. Simply run `ray-worker-start.sh` to rejoin after a restart.
+All nodes must run the exact same Python patch version (3.12.13). The provisioning script
+installs it with pyenv.
 
 ### nvidia-smi segfault
-If `nvidia-smi` crashes with a segmentation fault, the Windows NVIDIA driver is too old to support the current WSL2 kernel. Update to driver version 610.x or newer via GeForce Experience or the NVIDIA driver download page.
+The Windows NVIDIA driver is too old for the WSL2 kernel. Update to 610.x or newer.
 
 ---
 

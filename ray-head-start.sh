@@ -1,10 +1,11 @@
 #!/bin/bash
 # ==============================================================
 # Opray Cluster - Head Node Startup Script
-# Runs on IF-CALS-J3XGWM3 (WSL2, mirrored networking), LAN only.
-# Workers find the head by DNS name: IF-CALS-J3XGWM3.ad.ufl.edu
+# Runs on the head (WSL2, mirrored networking), LAN only.
+# Workers find the head by the DNS name in their ~/.opray.env.
 #
-# Install: cp ray-head-start.sh ~/scripts/ && chmod +x ~/scripts/ray-head-start.sh
+# Install as a service: bash install-head-service.sh  (opray-head.service)
+# Or run by hand from a terminal that stays open.
 #
 # MediaVault is a separate workload on this machine (ray-head.service,
 # ~/ray-head/.venv). Opray never uses that venv or that service, and
@@ -61,8 +62,9 @@ ray start --head \
   --verbose
 
 echo ""
-echo "Ray Dashboard: http://IF-CALS-J3XGWM3.ad.ufl.edu:8265  ($LAN_IP)"
-echo "Ray Address for workers: IF-CALS-J3XGWM3.ad.ufl.edu:6379  ($LAN_IP)"
+HEAD_NAME=$(hostname -f 2>/dev/null || hostname)
+echo "Ray Dashboard: http://$HEAD_NAME:8265  ($LAN_IP)"
+echo "Ray Address for workers: $HEAD_NAME:6379  ($LAN_IP)"
 
 if [[ "${OPRAY_METRICS:-0}" == "1" ]]; then
     echo "Starting Prometheus..."
@@ -70,6 +72,8 @@ if [[ "${OPRAY_METRICS:-0}" == "1" ]]; then
     sleep 3
 
     echo "Starting Grafana (needs sudo)..."
+    # The log is written as the invoking user on purpose.
+    # shellcheck disable=SC2024
     sudo grafana-server \
         --config /tmp/ray/session_latest/metrics/grafana/grafana.ini \
         --homepath /usr/share/grafana \

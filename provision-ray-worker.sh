@@ -3,9 +3,10 @@
 # Ray Worker Node Provisioning Script
 # Provisions any Ubuntu/Debian WSL2 machine as a Ray worker.
 # LAN only: the head is found by DNS name, never by Tailscale.
-# Usage: bash provision-ray-worker.sh [HEAD_HOST]
-#   HEAD_HOST defaults to IF-CALS-J3XGWM3.ad.ufl.edu
-#   (a 10.x IP also works if this machine can't resolve UF names)
+# Usage: bash provision-ray-worker.sh <head-host>
+#   <head-host> is the head's DNS name (preferred) or its 10.x IP.
+#   It is saved to ~/.opray.env (never committed). On later runs it
+#   can be omitted and the saved value is used.
 # Run from a clone of the repo: it installs ray-worker-join.sh
 # next to it into ~/scripts.
 # ============================================================
@@ -13,8 +14,11 @@
 set -e
 
 # ── Configuration ────────────────────────────────────────────
-HEAD_HOST="${1:-IF-CALS-J3XGWM3.ad.ufl.edu}"
-HEAD_PORT="6379"
+CONFIG="$HOME/.opray.env"
+# shellcheck source=/dev/null
+[[ -f "$CONFIG" ]] && source "$CONFIG"
+HEAD_HOST="${1:-${OPRAY_HEAD_HOST:-}}"
+HEAD_PORT="${OPRAY_HEAD_PORT:-6379}"
 PYTHON_VERSION="3.12.13"
 RAY_VERSION="2.58.0"
 VENV_PATH="$HOME/venvs/ray"
@@ -36,6 +40,9 @@ step() { echo -e "\n${YELLOW}--- $1 ---${NC}"; }
 # ── Step 1: System check ─────────────────────────────────────
 step "1/9 System Check"
 
+if [[ -z "$HEAD_HOST" ]]; then
+    fail "No head given. Usage: bash provision-ray-worker.sh <head-host>  (DNS name or 10.x IP)"
+fi
 log "Head node target: $HEAD_HOST:$HEAD_PORT (LAN)"
 
 # Never provision the head as a worker: J3XGWM3 keeps its own ray-worker.service
@@ -47,6 +54,15 @@ fi
 if [[ ! -f "$REPO_DIR/ray-worker-join.sh" ]]; then
     fail "ray-worker-join.sh not found next to this script. Run it from a clone of the Opray-cluster repo."
 fi
+
+# Save the site config (per machine, outside the repo)
+cat > "$CONFIG" << CFGEOF
+# Opray site config (written by provision-ray-worker.sh). Never commit.
+OPRAY_HEAD_HOST=$HEAD_HOST
+OPRAY_HEAD_PORT=$HEAD_PORT
+CFGEOF
+chmod 600 "$CONFIG"
+log "Saved head to $CONFIG"
 
 if ! nvidia-smi &>/dev/null; then
     fail "nvidia-smi failed. Update your Windows NVIDIA driver before provisioning."
@@ -193,7 +209,6 @@ Wants=network-online.target
 Type=simple
 User=$USER
 WorkingDirectory=$HOME
-Environment=RAY_HEAD_HOST=$HEAD_HOST
 ExecStart=$SCRIPTS_PATH/ray-worker-join.sh
 Restart=always
 RestartSec=30
@@ -254,8 +269,11 @@ echo "  To start the worker now:"
 echo "    ray stop --force; rm -rf /tmp/ray"
 echo "    sudo systemctl restart ray-worker.service"
 echo ""
+echo "  On Windows, provision-ray-worker-windows.ps1 keeps WSL running so this"
+echo "  service survives with nobody logged in. Run it if you haven't."
+echo ""
 echo "  To check worker status:"
 echo "    sudo systemctl status ray-worker.service"
 echo ""
-echo "  Worker will auto-start on next boot via systemd."
+echo "  ray-worker.service is the only thing that starts Ray on this worker."
 echo ""

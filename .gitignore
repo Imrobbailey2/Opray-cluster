@@ -5,3 +5,13 @@ __pycache__/
 .env
 venvs/
 *.log
+
+# Site details: never commit (this repo is public)
+inventory.local.md
+.opray.env
+*.local.md
+
+# Local data and downloaded tools
+data/
+prometheus-*/
+prometheus-*.tar.gz

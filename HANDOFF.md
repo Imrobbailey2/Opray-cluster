@@ -1,57 +1,47 @@
 # Opray Cluster: Handoff
 
-State as of **2026-12-17**. Update this file as work lands; `CLAUDE.md` has the standing rules.
+State as of **2026-12-17**. Update this file as work lands. `CLAUDE.md` has the standing rules.
+Host names and per-node details are in `inventory.local.md` (gitignored, shared privately).
 
-## Topology now
+## Where things stand
 
-DHCP reassigned every LAN address since November 2026. Addresses below are what DNS returned on
-Dec 17; don't rely on them. Use host names.
+- **Head:** running by hand from an open terminal, 12 CPU / 1 GPU. Not yet converted to
+  `opray-head.service` + `OprayAgent`.
+- **Workers:** none in the cluster. One A4000 worker still points at the head's old IP (now an
+  unrelated machine). The other four haven't been migrated. One worker is on a different subnet
+  and didn't answer ping.
 
-| Host | GPU | Address (Dec 17) | State |
-|---|---|---|---|
-| IF-CALS-J3XGWM3 (head) | RTX A4000 16GB | 10.242.22.60 | Ray head running (12 CPU, 1 GPU), started from an open terminal |
-| IF-CALS-JZL88V3 | RTX A4000 16GB | 10.242.22.53 | Not in cluster. Its unit still points at the old head IP 10.242.22.58, which is now an unrelated machine |
-| IF-CALS-94Q1LY3 | RTX A1000 6GB | 10.136.29.64 (other subnet, no ping reply) | Not migrated |
-| IF-CALS-GX640W2 | GTX 1080 ~8GB | 10.242.22.56 | Not migrated |
-| IF-CALS-6R4C3J4 | RTX 20GB | 10.242.22.71 | Not migrated. Z: drive must be mounted manually |
-| IF-CALS-0F009QE | Unknown (Surface Studio 2) | 10.242.22.65 | Not migrated |
+## Stabilization pass (Dec 17, 2026)
 
-`firstfolk-v2` (old head) is retired.
-
-## Done (Dec 17, 2026)
-
-- Head restarted on J3XGWM3 at its new IP, from a terminal tab that stays open.
-- Workers now find the head by DNS name: `ray-worker-join.sh` (new), `ray-worker-autostart.sh`.
-- Removed the Tailscale-era leftovers: the provisioning scripts no longer install Tailscale, and
-  the repo's `ray-head-start.sh` no longer sources MediaVault's venv.
-- Added MediaVault guards: the head script refuses to start if port 6379 is taken or `ray` isn't
-  from `~/venvs/ray`; worker provisioning refuses to run on the head.
-- README updated: node list, Ray 2.58.0, join steps, DNS/DHCP troubleshooting.
-- The guards passed syntax and logic checks but haven't been exercised live yet.
+Done in the repo; **not yet run on any machine**:
+- One start path per node: `ray-worker.service` → `ray-worker-join.sh` on workers,
+  `opray-head.service` on the head. Removed `ray-worker-autostart.sh` and `ray-worker-start.sh`.
+- `OprayAgent` scheduled task (`opray-agent.ps1`) runs as the distro owner and keeps WSL alive.
+  It replaces `RayWorkerBoot`, which ran `wsl` as SYSTEM (no distro) under a hard-coded user.
+- Pause/resume uses a flag file the agent watches. Before, the pause was undone by systemd's
+  restart 30 seconds later.
+- Site details moved out of git: `~/.opray.env` per machine, `inventory.local.md` for the team.
+- `check.sh` + GitHub Actions: syntax, shellcheck, PowerShell parse, and a site-detail scan.
 
 ## Next steps
 
-1. **Re-point JZL88V3** (at the machine; there's no SSH from the head). In WSL:
-   `git pull` the repo, run `bash provision-ray-worker.sh`, then
-   `ray stop --force; rm -rf /tmp/ray; sudo systemctl restart ray-worker`.
-   Check that it appears in `ray status` on the head and stays up.
-2. **Migrate the other workers** the same way: GX640W2, 6R4C3J4, 0F009QE, 94Q1LY3.
-   94Q1LY3 is on a different subnet (10.136.x) and didn't answer ping. Check that it can
-   reach the head on 6379 first.
-3. **Check DNS on each worker** before provisioning:
-   `getent ahostsv4 IF-CALS-J3XGWM3.ad.ufl.edu` must print a 10.x address. If it doesn't, see
-   README › WSL2 DNS resolution failure, or provision with the head's IP as the argument.
-4. **There's no `cluster_check.py`.** The old notes mention one, but it isn't in the repo or on
-   the head. Use `ray status` or the dashboard.
+1. **Pilot on the A4000 worker** (at the machine; there's no SSH from the head):
+   rerun both provisioning steps (README › Adding a worker), reboot, then check:
+   - it appears in `ray status` on the head and stays for a day;
+   - it survives sign-out and reboot with nobody signed in (`OprayAgent` task, S4U logon);
+   - **Pause Membership** stops it within ~15 s, and locking the screen brings it back.
+   Unverified until this pilot runs: that S4U tasks can run `wsl.exe`. If they can't, switch
+   the task to "Run whether user is logged on or not" with a stored password (Task Scheduler UI).
+2. **Convert the head:** stop the hand-run head (`ray stop`), run `bash install-head-service.sh`,
+   then `provision-ray-worker-windows.ps1 -Role Head`, then `sudo systemctl start opray-head`.
+3. **Migrate the other four workers** the same way once the pilot holds.
+4. **Check DNS on each worker** first: `getent ahostsv4 <head-host>` must print a 10.x address.
 
 ## Open decisions
 
-- **Head autostart.** The head stops on reboot or when the last WSL session closes. Options:
-  a Windows Task Scheduler job that keeps a WSL session open, or WSL idle-timeout settings
-  (untested). Leave MediaVault's `ray-head.service` out of this entirely.
-- **IP stability.** DNS names work around DHCP changes. A DHCP reservation for the head from
-  UF IT would remove the dependence on DNS.
-- **Tailscale cleanup.** Remove `firstfolk-v2` and the duplicate `if-cals-0f009qe-1` from the
-  tailnet admin console. J3XGWM3's WSL still has a `tailscale0` interface; the scripts ignore it.
-- **Repo visibility.** The repo is public and documents internal UF host names and subnet.
-  Decide whether that's acceptable or the repo should be private.
+- **IP stability:** a DHCP reservation for the head from campus IT would remove the DNS dependency.
+- **Tailscale cleanup:** remove the retired old head and a duplicate worker entry from the
+  tailnet admin console (names in `inventory.local.md`).
+- **Git history:** site details removed from current files are still in past commits. Rewriting
+  history (or making the repo private) is the only way to remove them.
+- **There's no `cluster_check.py`.** Older notes mention one; use `ray status`.

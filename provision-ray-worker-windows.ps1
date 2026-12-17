@@ -3,12 +3,26 @@
 # "Insomnia" mode: machine stays awake and joins the cluster
 # at boot even when no user is logged in.
 #
-# Run this in PowerShell (Admin) on any new Windows 11 worker.
+# Run in PowerShell (Admin), signed in as the Windows account that
+# owns the WSL distro (the account whose Ubuntu runs Ray).
+#   Worker:  .\provision-ray-worker-windows.ps1
+#   Head:    .\provision-ray-worker-windows.ps1 -Role Head
 # ==============================================================
+param(
+    [ValidateSet("Worker", "Head")]
+    [string]$Role           = "Worker",
+    [string]$Distro         = "Ubuntu",
+    [string]$WSL2MemoryGB   = "16GB",   # Tune to machine RAM
+    [int]   $WSL2Processors = 12        # Reserve cores for Ray
+)
 
-# ── Configurable Variables ────────────────────────────────────
-$WSL2MemoryGB  = "16GB"   # Tune to machine RAM
-$WSL2Processors = 12      # Reserve cores for Ray
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+           ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { Write-Host "Run this from an elevated (Admin) PowerShell." -ForegroundColor Red; exit 1 }
+
+# WSL distros belong to a Windows account; the agent task runs as this one.
+$Owner   = "$env:USERDOMAIN\$env:USERNAME"
+$Service = if ($Role -eq "Head") { "opray-head" } else { "ray-worker" }
 
 Write-Host ""
 Write-Host "================================================" -ForegroundColor Cyan
@@ -56,6 +70,7 @@ processors=$WSL2Processors
 networkingMode=mirrored
 autoProxy=true
 kernelCommandLine=systemd.unified_cgroup_hierarchy=1
+dnsTunneling=true
 "@ | Set-Content "$env:USERPROFILE\.wslconfig"
 
 Write-Host "  OK  .wslconfig written to $env:USERPROFILE\.wslconfig" -ForegroundColor Green
@@ -108,136 +123,161 @@ if ($existingRange) {
 
 # -- 5/5 Scheduled Tasks and Helper Scripts --------------------
 Write-Host ""
-Write-Host "[ 5/5 ] Creating scheduled tasks and helper scripts..." -ForegroundColor Yellow
+Write-Host "[ 5/5 ] Creating scheduled tasks and helper scripts ($Role, owner $Owner)..." -ForegroundColor Yellow
 
 $dataDir = "C:\ProgramData\Opray-cluster"
 if (-not (Test-Path $dataDir)) {
     New-Item -ItemType Directory -Path $dataDir | Out-Null
     Write-Host "  OK  Created $dataDir" -ForegroundColor Green
 }
+# Any signed-in user may pause (create the flag file); SYSTEM resumes.
+icacls $dataDir /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
+Write-Host "  OK  Users may create the pause flag in $dataDir" -ForegroundColor Green
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-foreach ($file in @("ray-worker-notify.ps1", "ray-worker-resume.ps1")) {
+$helpers = @("opray-agent.ps1")
+if ($Role -eq "Worker") { $helpers += @("ray-worker-notify.ps1", "ray-worker-resume.ps1") }
+foreach ($file in $helpers) {
     $src = Join-Path $scriptDir $file
     $dst = Join-Path $dataDir $file
     if (Test-Path $src) {
         Copy-Item $src $dst -Force
         Write-Host "  OK  Copied $file to $dataDir" -ForegroundColor Green
     } else {
-        Write-Host "  WARN  $file not found next to provisioning script - download manually if needed" -ForegroundColor Yellow
+        # Script was downloaded on its own (README flow): fetch the helper from the same repo.
+        $url = "https://raw.githubusercontent.com/Imrobbailey2/Opray-cluster/main/$file"
+        try {
+            Invoke-WebRequest -Uri $url -OutFile $dst -UseBasicParsing
+            Write-Host "  OK  Downloaded $file to $dataDir" -ForegroundColor Green
+        } catch {
+            Write-Host "  FAIL Couldn't get $file ($url). Run this from a clone of the repo." -ForegroundColor Red
+            exit 1
+        }
     }
 }
 
-# Task a: RayWorkerBoot (SYSTEM, AtStartup)
-$bootAction = New-ScheduledTaskAction `
-    -Execute "wsl.exe" `
-    -Argument "-u robbailey -e bash -c '~/scripts/ray-worker-autostart.sh'"
-
-$bootTrigger = New-ScheduledTaskTrigger -AtStartup
-$bootTrigger.Delay = "PT60S"
-
-$bootSettings = New-ScheduledTaskSettingsSet `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 0) `
-    -RestartCount 3 `
-    -RestartInterval (New-TimeSpan -Minutes 1) `
-    -StartWhenAvailable
-
-$bootPrincipal = New-ScheduledTaskPrincipal `
-    -UserId "SYSTEM" `
-    -LogonType ServiceAccount `
-    -RunLevel Highest
-
-$existing = Get-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerBoot" -ErrorAction SilentlyContinue
-if ($existing) { Unregister-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerBoot" -Confirm:$false }
-Register-ScheduledTask `
-    -TaskName "RayWorkerBoot" `
-    -TaskPath "\Opray\" `
-    -Action $bootAction `
-    -Trigger $bootTrigger `
-    -Settings $bootSettings `
-    -Principal $bootPrincipal `
-    -Description "Opray: Starts Ray GPU worker at system boot (insomnia mode)" | Out-Null
-Write-Host "  OK  Task created: \Opray\RayWorkerBoot" -ForegroundColor Green
-
-# Task b: RayWorkerNotify (Users, AtLogon)
-$notifyAction = New-ScheduledTaskAction `
-    -Execute "powershell.exe" `
-    -Argument "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$dataDir\ray-worker-notify.ps1`""
-
-$notifyTrigger = New-ScheduledTaskTrigger -AtLogOn
-
-$notifySettings = New-ScheduledTaskSettingsSet `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 2) `
-    -StartWhenAvailable
-
-$notifyPrincipal = New-ScheduledTaskPrincipal `
-    -GroupId "BUILTIN\Users" `
-    -RunLevel Highest
-
-$existing = Get-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerNotify" -ErrorAction SilentlyContinue
-if ($existing) { Unregister-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerNotify" -Confirm:$false }
-Register-ScheduledTask `
-    -TaskName "RayWorkerNotify" `
-    -TaskPath "\Opray\" `
-    -Action $notifyAction `
-    -Trigger $notifyTrigger `
-    -Settings $notifySettings `
-    -Principal $notifyPrincipal `
-    -Description "Opray: Notifies logged-in user that this machine is an active cluster worker" | Out-Null
-Write-Host "  OK  Task created: \Opray\RayWorkerNotify" -ForegroundColor Green
-
-# Task c: RayWorkerResume (SYSTEM, Winlogon Event 7002)
-$resumeAction = New-ScheduledTaskAction `
-    -Execute "powershell.exe" `
-    -Argument "-ExecutionPolicy Bypass -File `"$dataDir\ray-worker-resume.ps1`""
-
-$resumeTrigger = New-CimInstance -ClassName MSFT_TaskEventTrigger `
-    -Namespace Root/Microsoft/Windows/TaskScheduler `
-    -ClientOnly `
-    -Property @{
-        Enabled      = $true
-        Subscription = "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Winlogon'] and EventID=7002]]</Select></Query></QueryList>"
+# Old task: ran wsl as SYSTEM (which has no distro) and started Ray outside systemd.
+foreach ($old in @("RayWorkerBoot")) {
+    if (Get-ScheduledTask -TaskPath "\Opray\" -TaskName $old -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskPath "\Opray\" -TaskName $old -Confirm:$false
+        Write-Host "  OK  Removed old task \Opray\$old" -ForegroundColor Green
     }
+}
 
-$resumeSettings = New-ScheduledTaskSettingsSet `
-    -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+# Task a: OprayAgent (distro owner, S4U, AtStartup): keeps WSL alive, applies pause flag
+$agentAction = New-ScheduledTaskAction `
+    -Execute "powershell.exe" `
+    -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$dataDir\opray-agent.ps1`" -Distro $Distro -Service $Service"
+
+$agentTrigger = New-ScheduledTaskTrigger -AtStartup
+$agentTrigger.Delay = "PT60S"
+
+$agentSettings = New-ScheduledTaskSettingsSet `
+    -ExecutionTimeLimit (New-TimeSpan -Hours 0) `
+    -RestartCount 999 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
+    -MultipleInstances IgnoreNew `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries `
     -StartWhenAvailable
 
-$resumePrincipal = New-ScheduledTaskPrincipal `
-    -UserId "SYSTEM" `
-    -LogonType ServiceAccount `
-    -RunLevel Highest
+$agentPrincipal = New-ScheduledTaskPrincipal `
+    -UserId $Owner `
+    -LogonType S4U `
+    -RunLevel Limited
 
-$existing = Get-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerResume" -ErrorAction SilentlyContinue
-if ($existing) { Unregister-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerResume" -Confirm:$false }
+$existing = Get-ScheduledTask -TaskPath "\Opray\" -TaskName "OprayAgent" -ErrorAction SilentlyContinue
+if ($existing) { Unregister-ScheduledTask -TaskPath "\Opray\" -TaskName "OprayAgent" -Confirm:$false }
 Register-ScheduledTask `
-    -TaskName "RayWorkerResume" `
+    -TaskName "OprayAgent" `
     -TaskPath "\Opray\" `
-    -Action $resumeAction `
-    -Trigger $resumeTrigger `
-    -Settings $resumeSettings `
-    -Principal $resumePrincipal `
-    -Description "Opray: Resumes Ray worker after user locks screen or signs out" | Out-Null
-Write-Host "  OK  Task created: \Opray\RayWorkerResume" -ForegroundColor Green
+    -Action $agentAction `
+    -Trigger $agentTrigger `
+    -Settings $agentSettings `
+    -Principal $agentPrincipal `
+    -Description "Opray: keeps WSL running so systemd runs $Service; applies pause/resume" | Out-Null
+Write-Host "  OK  Task created: \Opray\OprayAgent (runs as $Owner, service $Service)" -ForegroundColor Green
+
+if ($Role -eq "Worker") {
+    # Task b: RayWorkerNotify (Users, AtLogon): dialog with Pause button
+    $notifyAction = New-ScheduledTaskAction `
+        -Execute "powershell.exe" `
+        -Argument "-WindowStyle Hidden -ExecutionPolicy Bypass -File `"$dataDir\ray-worker-notify.ps1`""
+    $notifyTrigger = New-ScheduledTaskTrigger -AtLogOn
+    $notifySettings = New-ScheduledTaskSettingsSet `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 2) `
+        -StartWhenAvailable
+    $notifyPrincipal = New-ScheduledTaskPrincipal `
+        -GroupId "BUILTIN\Users" `
+        -RunLevel Limited
+
+    $existing = Get-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerNotify" -ErrorAction SilentlyContinue
+    if ($existing) { Unregister-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerNotify" -Confirm:$false }
+    Register-ScheduledTask `
+        -TaskName "RayWorkerNotify" `
+        -TaskPath "\Opray\" `
+        -Action $notifyAction `
+        -Trigger $notifyTrigger `
+        -Settings $notifySettings `
+        -Principal $notifyPrincipal `
+        -Description "Opray: tells the signed-in user this machine is a cluster worker; offers Pause" | Out-Null
+    Write-Host "  OK  Task created: \Opray\RayWorkerNotify" -ForegroundColor Green
+
+    # Task c: RayWorkerResume (SYSTEM, Winlogon Event 7002): removes the pause flag
+    $resumeAction = New-ScheduledTaskAction `
+        -Execute "powershell.exe" `
+        -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$dataDir\ray-worker-resume.ps1`""
+    $resumeTrigger = New-CimInstance -ClassName MSFT_TaskEventTrigger `
+        -Namespace Root/Microsoft/Windows/TaskScheduler `
+        -ClientOnly `
+        -Property @{
+            Enabled      = $true
+            Subscription = "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Winlogon'] and EventID=7002]]</Select></Query></QueryList>"
+        }
+    $resumeSettings = New-ScheduledTaskSettingsSet `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+        -StartWhenAvailable
+    $resumePrincipal = New-ScheduledTaskPrincipal `
+        -UserId "SYSTEM" `
+        -LogonType ServiceAccount `
+        -RunLevel Highest
+
+    $existing = Get-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerResume" -ErrorAction SilentlyContinue
+    if ($existing) { Unregister-ScheduledTask -TaskPath "\Opray\" -TaskName "RayWorkerResume" -Confirm:$false }
+    Register-ScheduledTask `
+        -TaskName "RayWorkerResume" `
+        -TaskPath "\Opray\" `
+        -Action $resumeAction `
+        -Trigger $resumeTrigger `
+        -Settings $resumeSettings `
+        -Principal $resumePrincipal `
+        -Description "Opray: resumes the Ray worker after the user locks the screen or signs out" | Out-Null
+    Write-Host "  OK  Task created: \Opray\RayWorkerResume" -ForegroundColor Green
+}
 
 # -- Summary ---------------------------------------------------
 Write-Host ""
 Write-Host "================================================" -ForegroundColor Cyan
-Write-Host "  Provisioning Complete                        " -ForegroundColor Cyan
+Write-Host "  Provisioning Complete ($Role)                 " -ForegroundColor Cyan
 Write-Host "================================================" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Power:     Insomnia mode active (no sleep/hibernate)" -ForegroundColor White
 Write-Host "  Updates:   Windows Update auto-restart deferred" -ForegroundColor White
-Write-Host "  Network:   WSL2 mirrored networking configured ($WSL2MemoryGB RAM, $WSL2Processors cores)" -ForegroundColor White
+Write-Host "  Network:   WSL2 mirrored networking + DNS tunneling ($WSL2MemoryGB RAM, $WSL2Processors cores)" -ForegroundColor White
 Write-Host "  Firewall:  Ray ports open (All profiles)" -ForegroundColor White
-Write-Host "  Tasks:     RayWorkerBoot, RayWorkerNotify, RayWorkerResume" -ForegroundColor White
+Write-Host "  Agent:     \Opray\OprayAgent keeps $Distro running for $Service (as $Owner)" -ForegroundColor White
 Write-Host ""
 Write-Host "  Next steps:" -ForegroundColor Yellow
 Write-Host "    1. Restart WSL2:" -ForegroundColor White
 Write-Host "       wsl --shutdown" -ForegroundColor Gray
-Write-Host "    2. Open Ubuntu and run (LAN only; no Tailscale needed):" -ForegroundColor White
-Write-Host "       git clone https://github.com/Imrobbailey2/Opray-cluster.git" -ForegroundColor Gray
-Write-Host "       bash Opray-cluster/provision-ray-worker.sh" -ForegroundColor Gray
-Write-Host ""
-Write-Host "  This machine will auto-join the cluster on next reboot." -ForegroundColor Green
+if ($Role -eq "Worker") {
+    Write-Host "    2. Open Ubuntu and run (LAN only; no Tailscale needed):" -ForegroundColor White
+    Write-Host "       git clone https://github.com/Imrobbailey2/Opray-cluster.git" -ForegroundColor Gray
+    Write-Host "       bash Opray-cluster/provision-ray-worker.sh <head-host>" -ForegroundColor Gray
+} else {
+    Write-Host "    2. Open Ubuntu and run, from the repo clone:" -ForegroundColor White
+    Write-Host "       bash install-head-service.sh" -ForegroundColor Gray
+}
+Write-Host "    3. Reboot, or start the agent now:" -ForegroundColor White
+Write-Host "       Start-ScheduledTask -TaskPath '\Opray\' -TaskName OprayAgent" -ForegroundColor Gray
 Write-Host ""
