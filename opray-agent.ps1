@@ -50,7 +50,8 @@ while ($true) {
         if (-not $paused) { Invoke-Systemctl "start" }
     }
 
-    $wantPaused = Test-Path $flag
+    # Only workers pause. On the head the flag is ignored.
+    $wantPaused = ($Service -eq "ray-worker") -and (Test-Path $flag)
     if ($wantPaused -and -not $paused) {
         Invoke-Systemctl "stop"
         $paused = $true

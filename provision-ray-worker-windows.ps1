@@ -157,7 +157,11 @@ foreach ($file in $helpers) {
 }
 
 # Old task: ran wsl as SYSTEM (which has no distro) and started Ray outside systemd.
-foreach ($old in @("RayWorkerBoot")) {
+# On the head, also remove worker-only tasks left from an earlier worker setup:
+# their Pause button must never stop the head.
+$staleTasks = @("RayWorkerBoot")
+if ($Role -eq "Head") { $staleTasks += @("RayWorkerNotify", "RayWorkerResume") }
+foreach ($old in $staleTasks) {
     if (Get-ScheduledTask -TaskPath "\Opray\" -TaskName $old -ErrorAction SilentlyContinue) {
         Unregister-ScheduledTask -TaskPath "\Opray\" -TaskName $old -Confirm:$false
         Write-Host "  OK  Removed old task \Opray\$old" -ForegroundColor Green
