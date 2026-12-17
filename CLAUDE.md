@@ -28,8 +28,8 @@ covers current state and open work. The node list (host names, GPUs) is in
 ## How things run
 
 - WSL stops a distro once no session is open. On every node, the Windows task
-  `\Opray\OprayAgent` (`opray-agent.ps1`, run as the distro owner) holds a session open so
-  systemd keeps Ray up. A one-off `wsl -- ...` call does not keep anything running.
+  `\Opray\OprayAgent` (`opray-agent.ps1`, run as the distro owner with a stored password, since
+  UF refuses S4U logons) holds a session open so systemd keeps Ray up. A one-off `wsl -- ...` call does not keep anything running.
 - Status: `source ~/venvs/ray/bin/activate && ray status`. Dashboard: `http://<head-host>:8265`.
 - Re-point a worker: `ray stop --force; rm -rf /tmp/ray; sudo systemctl restart ray-worker`.
 

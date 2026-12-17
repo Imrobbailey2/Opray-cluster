@@ -18,7 +18,7 @@ Windows 11 machines run Ray inside WSL2 Ubuntu with **mirrored networking**.
 | `ray-worker.service` | worker, WSL | **The only thing that starts Ray on a worker.** Runs `~/scripts/ray-worker-join.sh` |
 | `ray-worker-join.sh` | worker, WSL | Reads `~/.opray.env`, resolves the head and this node's 10.x IP, runs `ray start --block` |
 | `opray-head.service` | head, WSL | Runs `~/scripts/ray-head-start.sh` (installed by `install-head-service.sh`) |
-| `\Opray\OprayAgent` task | Windows, every node | Runs `opray-agent.ps1` as the distro owner at boot. Keeps one WSL session open so the distro (and systemd) stays up with nobody logged in. Applies pause/resume |
+| `\Opray\OprayAgent` task | Windows, every node | Runs `opray-agent.ps1` as the distro owner at boot, with a stored password. Keeps one WSL session open so the distro (and systemd) stays up with nobody logged in. Applies pause/resume |
 | `\Opray\RayWorkerNotify` task | Windows, worker | At sign-in, shows a dialog with **Pause Membership**, which creates `C:\ProgramData\Opray-cluster\paused` |
 | `\Opray\RayWorkerResume` task | Windows, worker | On lock or sign-out, deletes that flag. The agent then restarts `ray-worker` |
 
@@ -48,13 +48,15 @@ Invoke-WebRequest `
     -Uri "https://raw.githubusercontent.com/Imrobbailey2/Opray-cluster/main/provision-ray-worker-windows.ps1" `
     -OutFile "$env:USERPROFILE\provision-ray-worker-windows.ps1"
 
-& "$env:USERPROFILE\provision-ray-worker-windows.ps1"
+& "$env:USERPROFILE\provision-ray-worker-windows.ps1" -StorePassword
 wsl --shutdown
 ```
 
 It sets insomnia power settings, defers Windows Update restarts, writes `.wslconfig`
 (mirrored networking, DNS tunneling), opens the Ray ports in the firewall (all profiles),
-and registers the three `\Opray\` tasks. It fetches its helper scripts from this repo if
+and registers the three `\Opray\` tasks. `-StorePassword` asks for your Windows password in a
+credential prompt and hands it to Task Scheduler, so the agent runs with nobody signed in
+(see *Agent task won't start* below). It fetches its helper scripts from this repo if
 they aren't next to it. Re-running it is safe, and it removes the old `RayWorkerBoot` task.
 
 Then open Ubuntu and check:
@@ -101,7 +103,8 @@ On the head, from the repo clone in WSL:
 bash install-head-service.sh        # installs ~/scripts/ray-head-start.sh + opray-head.service
 ```
 
-On Windows (Admin PowerShell, distro owner): `.\provision-ray-worker-windows.ps1 -Role Head`.
+On Windows (Admin PowerShell, distro owner): `.\provision-ray-worker-windows.ps1 -Role Head -StorePassword`.
+Run it from a local folder, not from `\\wsl.localhost\...`: elevated sessions often can't see the WSL share.
 That adds the agent, which keeps WSL running so the head survives sign-out and comes back
 after a reboot. The Pause/Resume tasks are worker-only.
 
@@ -158,6 +161,14 @@ unreachable IP. The Windows provisioning script turns on mirrored networking.
 WSL stops a distro once no session is open, and Ray goes with it. The `OprayAgent` task holds a
 session open. If a node drops out after sign-out, check that the task is running and read
 `C:\ProgramData\Opray-cluster\agent.log`.
+
+### Agent task won't start (UF domain)
+Task Scheduler logs `LogonUserS4U` failing with `0x8007052E`: the domain refuses the password-less
+S4U logon. Provision with `-StorePassword`. When your Windows password changes, the task stops
+starting; rerun the Windows script with `-StorePassword`, or update the password in Task Scheduler
+(`\Opray\OprayAgent` › Properties › OK). A dedicated service account from IT would avoid this.
+Check the task with `Get-ScheduledTaskInfo -TaskPath '\Opray\' -TaskName OprayAgent`
+(`LastTaskResult` 267009 = running).
 
 ### WSL2 cgroup memory monitor
 WSL2 reports cgroup memory wrongly, and Ray's memory monitor can block the raylet long enough

@@ -1,7 +1,8 @@
 # ==============================================================
 # Opray Cluster - Windows agent (head and workers)
 # Run at boot by the \Opray\OprayAgent scheduled task, as the Windows
-# account that owns the WSL distro (S4U: no stored password).
+# account that owns the WSL distro (stored password on UF machines;
+# see -StorePassword in provision-ray-worker-windows.ps1).
 #
 # 1. Keeps one WSL session open so the distro (and systemd, which runs
 #    Ray) doesn't shut down when nobody is logged in.

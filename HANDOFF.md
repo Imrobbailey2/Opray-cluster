@@ -5,8 +5,9 @@ Host names and per-node details are in `inventory.local.md` (gitignored, shared 
 
 ## Where things stand
 
-- **Head:** running by hand from an open terminal, 12 CPU / 1 GPU. Not yet converted to
-  `opray-head.service` + `OprayAgent`.
+- **Head:** provisioned on Dec 17: `opray-head.service` (enabled) plus Windows `-Role Head`.
+  The `OprayAgent` task uses a stored password: UF refuses S4U logons (`0x8007052E`).
+  **When the owner's UF password changes, rerun the Windows script with `-StorePassword`.**
 - **Workers:** none in the cluster. One A4000 worker still points at the head's old IP (now an
   unrelated machine). The other four haven't been migrated. One worker is on a different subnet
   and didn't answer ping.
@@ -30,12 +31,9 @@ Done in the repo; **not yet run on any machine**:
    - it appears in `ray status` on the head and stays for a day;
    - it survives sign-out and reboot with nobody signed in (`OprayAgent` task, S4U logon);
    - **Pause Membership** stops it within ~15 s, and locking the screen brings it back.
-   Unverified until this pilot runs: that S4U tasks can run `wsl.exe`. If they can't, switch
-   the task to "Run whether user is logged on or not" with a stored password (Task Scheduler UI).
-2. **Convert the head:** stop the hand-run head (`ray stop`), run `bash install-head-service.sh`,
-   then `provision-ray-worker-windows.ps1 -Role Head`, then `sudo systemctl start opray-head`.
-3. **Migrate the other four workers** the same way once the pilot holds.
-4. **Check DNS on each worker** first: `getent ahostsv4 <head-host>` must print a 10.x address.
+   Use `-StorePassword` on the Windows step (S4U is refused on UF machines).
+2. **Migrate the other four workers** the same way once the pilot holds.
+3. **Check DNS on each worker** first: `getent ahostsv4 <head-host>` must print a 10.x address.
 
 ## Open decisions
 

@@ -5,15 +5,21 @@
 #
 # Run in PowerShell (Admin), signed in as the Windows account that
 # owns the WSL distro (the account whose Ubuntu runs Ray).
-#   Worker:  .\provision-ray-worker-windows.ps1
-#   Head:    .\provision-ray-worker-windows.ps1 -Role Head
+#   Worker:  .\provision-ray-worker-windows.ps1 -StorePassword
+#   Head:    .\provision-ray-worker-windows.ps1 -Role Head -StorePassword
+# -StorePassword: the agent runs with your stored Windows password, so it
+# works with nobody signed in. Needed on UF domain machines, where the
+# password-less S4U logon is refused (error 0x8007052E). You type the
+# password into a Windows credential prompt; it goes to Task Scheduler
+# only. When your password changes, rerun with -StorePassword.
 # ==============================================================
 param(
     [ValidateSet("Worker", "Head")]
     [string]$Role           = "Worker",
     [string]$Distro         = "Ubuntu",
     [string]$WSL2MemoryGB   = "16GB",   # Tune to machine RAM
-    [int]   $WSL2Processors = 12        # Reserve cores for Ray
+    [int]   $WSL2Processors = 12,       # Reserve cores for Ray
+    [switch]$StorePassword
 )
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -185,22 +191,30 @@ $agentSettings = New-ScheduledTaskSettingsSet `
     -DontStopIfGoingOnBatteries `
     -StartWhenAvailable
 
-$agentPrincipal = New-ScheduledTaskPrincipal `
-    -UserId $Owner `
-    -LogonType S4U `
-    -RunLevel Limited
-
 $existing = Get-ScheduledTask -TaskPath "\Opray\" -TaskName "OprayAgent" -ErrorAction SilentlyContinue
 if ($existing) { Unregister-ScheduledTask -TaskPath "\Opray\" -TaskName "OprayAgent" -Confirm:$false }
-Register-ScheduledTask `
-    -TaskName "OprayAgent" `
-    -TaskPath "\Opray\" `
-    -Action $agentAction `
-    -Trigger $agentTrigger `
-    -Settings $agentSettings `
-    -Principal $agentPrincipal `
-    -Description "Opray: keeps WSL running so systemd runs $Service; applies pause/resume" | Out-Null
-Write-Host "  OK  Task created: \Opray\OprayAgent (runs as $Owner, service $Service)" -ForegroundColor Green
+
+$agentTask = @{
+    TaskName    = "OprayAgent"
+    TaskPath    = "\Opray\"
+    Action      = $agentAction
+    Trigger     = $agentTrigger
+    Settings    = $agentSettings
+    Description = "Opray: keeps WSL running so systemd runs $Service; applies pause/resume"
+}
+if ($StorePassword) {
+    $cred = Get-Credential -UserName $Owner -Message "Windows password for $Owner. Task Scheduler stores it so the Opray agent runs with nobody signed in."
+    if ($null -eq $cred) { Write-Host "  FAIL No credentials entered." -ForegroundColor Red; exit 1 }
+    Register-ScheduledTask @agentTask -User $cred.UserName -Password $cred.GetNetworkCredential().Password -RunLevel Limited | Out-Null
+    $cred = $null
+    $logonNote = "stored password"
+} else {
+    $agentPrincipal = New-ScheduledTaskPrincipal -UserId $Owner -LogonType S4U -RunLevel Limited
+    Register-ScheduledTask @agentTask -Principal $agentPrincipal | Out-Null
+    $logonNote = "S4U, no stored password"
+    Write-Host "  NOTE On a domain that refuses S4U (UF does), this task can't start. Rerun with -StorePassword." -ForegroundColor Yellow
+}
+Write-Host "  OK  Task created: \Opray\OprayAgent (runs as $Owner, $logonNote, service $Service)" -ForegroundColor Green
 
 if ($Role -eq "Worker") {
     # Task b: RayWorkerNotify (Users, AtLogon): dialog with Pause button
