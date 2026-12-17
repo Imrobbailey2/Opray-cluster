@@ -6,11 +6,20 @@ Distributed GPU compute cluster for LLM inference, rendering, ML training, and c
 
 ## Cluster Nodes
 
-| Role | GPU | VRAM |
-|---|---|---|
-| Head Node + Primary Worker | NVIDIA RTX A4000 | 16GB |
-| Worker 1 | NVIDIA RTX A1000 | 6GB |
-| Worker 2 | NVIDIA RTX A4000 | 16GB |
+Network: UF LAN only (10.242.22.0/23). Don't mix LAN and Tailscale addresses.
+The head is found by DNS name, **`IF-CALS-J3XGWM3.ad.ufl.edu`**, because DHCP
+moves LAN IPs around (it changed every address in the cluster between Nov and Dec 2026).
+
+| Host | Role | GPU | VRAM | Status (Dec 2026) |
+|---|---|---|---|---|
+| IF-CALS-J3XGWM3 | Head + worker | RTX A4000 | 16GB | Running |
+| IF-CALS-JZL88V3 | Worker | RTX A4000 | 16GB | Needs re-pointing to head hostname |
+| IF-CALS-94Q1LY3 | Worker | RTX A1000 | 6GB | Not migrated |
+| IF-CALS-GX640W2 | Worker | GTX 1080 | ~8GB | Not migrated |
+| IF-CALS-6R4C3J4 | Worker | RTX (20GB) | 20GB | Not migrated; Z: drive must be mounted manually |
+| IF-CALS-0F009QE | Worker (Surface Studio 2) | Unknown | — | Not migrated |
+
+`firstfolk-v2` was the old head and is retired.
 
 ---
 
@@ -82,18 +91,33 @@ Clone this repo and run the provisioning script:
 
 ```bash
 git clone https://github.com/Imrobbailey2/Opray-cluster.git
-bash Opray-cluster/provision-ray-worker.sh <HEAD_NODE_IP>
+bash Opray-cluster/provision-ray-worker.sh IF-CALS-J3XGWM3.ad.ufl.edu
 ```
 
 The provisioning script is **idempotent** — safe to run multiple times on the same machine. It detects what is already installed and skips those steps. On a fresh machine expect 5–10 minutes for Python compilation.
 
 ---
 
-### Step 3 — Join the Cluster
+### Step 3 — Join the Cluster (systemd service)
+
+Workers run Ray as `ray-worker.service`, which calls `ray-worker-join.sh`. The script
+resolves the head's name and this node's own 10.x address each time it starts, so the unit
+never holds an IP:
 
 ```bash
-RAY_HEAD_IP=<HEAD_NODE_IP> ~/scripts/ray-worker-start.sh
+pip install -U "ray[default]==2.58.0"        # inside ~/venvs/ray
+sudo systemctl edit --full ray-worker
+#   ExecStart=/home/<user>/Opray-cluster/ray-worker-join.sh
+#   (remove any old --address / --node-ip-address lines)
+ray stop --force; rm -rf /tmp/ray
+sudo systemctl daemon-reload && sudo systemctl restart ray-worker
+journalctl -u ray-worker -n 20              # expect "ray-worker-join: head IF-CALS-J3XGWM3..."
 ```
+
+If the worker's DNS can't resolve `*.ad.ufl.edu` (see *WSL2 DNS resolution failure* below),
+set the head IP for now with `Environment=RAY_HEAD_HOST=<10.x IP>` in the unit.
+
+For a one-off manual join you can still run `RAY_HEAD_IP=<HEAD_IP> ~/scripts/ray-worker-start.sh`.
 
 The worker should appear in the dashboard within 30 seconds and remain connected. If it disconnects, verify the Windows firewall rules were applied in Step 1.
 
@@ -103,17 +127,22 @@ The worker should appear in the dashboard within 30 seconds and remain connected
 
 ### Starting the Head Node (run once per WSL2 session)
 
+The head isn't a service, so it stops on reboot or `wsl --shutdown`. Restart it with:
+
 ```bash
-source ~/venvs/ray/bin/activate
-~/scripts/ray-head-start.sh
+~/scripts/ray-head-start.sh      # activates ~/venvs/ray itself
 ```
+
+On J3XGWM3, two systemd units are **disabled on purpose**. Leave them disabled:
+- `ray-worker.service`: old Opray worker config (Tailscale-era).
+- `ray-head.service`: **MediaVault**, a separate workload using `~/ray-head/.venv`. Don't touch it.
 
 ---
 
 ## Dashboard
 
 ```
-http://<HEAD_NODE_IP>:8265
+http://IF-CALS-J3XGWM3.ad.ufl.edu:8265
 ```
 
 The dashboard shows all connected nodes, GPU availability, VRAM usage, and job queue status.
@@ -137,6 +166,11 @@ Ubuntu versions past end-of-life (e.g., Resolute) have their package repositorie
 ### WSL2 DNS resolution failure
 Some WSL2 configurations fail to resolve hostnames (`Temporary failure resolving 'archive.ubuntu.com'`). The provisioning script detects this before running any apt operations and automatically fixes `/etc/resolv.conf` by setting nameservers to `8.8.8.8` and `8.8.4.4`.
 
+**Side effect:** public DNS can't resolve UF names like `IF-CALS-J3XGWM3.ad.ufl.edu`, so a worker with that fix can't find the head by name. Check with `getent ahostsv4 IF-CALS-J3XGWM3.ad.ufl.edu`. If it returns nothing, either restore UF DNS in `/etc/resolv.conf` or set `RAY_HEAD_HOST=<head 10.x IP>` in the worker unit.
+
+### Head IP changed (DHCP)
+LAN addresses aren't reserved. If workers can't connect, the head's IP has probably moved. Workers using `ray-worker-join.sh` pick up the new IP on their next restart (`sudo systemctl restart ray-worker`). DNS also returns link-local `169.254.x` / `fe80::` records for the head; the scripts filter those out and use only the 10.x address.
+
 ### Python version mismatch
 All nodes must run the **exact same Python patch version**. This cluster uses Python 3.12.13. The provisioning script installs this version via pyenv regardless of the system Python version.
 
@@ -152,7 +186,7 @@ If `nvidia-smi` crashes with a segmentation fault, the Windows NVIDIA driver is 
 
 | Component | Version |
 |---|---|
-| Ray | 2.55.1 |
+| Ray | 2.58.0 |
 | Python | 3.12.13 |
 | PyTorch | 2.6.0 |
 | CUDA | 12.4 |

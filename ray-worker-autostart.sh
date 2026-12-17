@@ -3,6 +3,8 @@
 # Opray Cluster - Worker Auto-Start Script
 # Runs at system boot via Windows Task Scheduler (SYSTEM account)
 # No interactive input required.
+# The head is found by DNS name (HEAD_HOST), so DHCP changes need no edit.
+# LAN only: Tailscale addresses are not used.
 # ==============================================================
 
 export RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO=0
@@ -10,7 +12,13 @@ export RAY_USAGE_STATS_ENABLED=0
 export RAY_DISABLE_MEMORY_MONITOR=1
 
 LOG_FILE="/tmp/ray-autostart.log"
-HEAD_IP="100.117.146.7"   # firstfolk-v2 Tailscale IP -- permanent
+HEAD_HOST="${RAY_HEAD_HOST:-IF-CALS-J3XGWM3.ad.ufl.edu}"
+
+# Resolve the head's LAN IPv4. DNS also returns link-local (169.254/fe80)
+# records for the head, which Ray cannot use, so keep only 10.x.
+resolve_head() {
+    getent ahostsv4 "$HEAD_HOST" | awk '$1 ~ /^10\./ {print $1; exit}'
+}
 
 echo "$(date) -- Opray worker autostart beginning" >> "$LOG_FILE"
 
@@ -20,11 +28,12 @@ if [[ -f /tmp/ray-paused ]]; then
     rm -f /tmp/ray-paused
 fi
 
-# Wait for Tailscale and head node (nc instead of ping -- Tailscale may block ICMP)
-echo "$(date) -- Waiting for network and head node at $HEAD_IP:6379..." >> "$LOG_FILE"
+# Wait for network and head node (nc on the GCS port; ICMP may be blocked)
+echo "$(date) -- Waiting for network and head node $HEAD_HOST:6379..." >> "$LOG_FILE"
 NETWORK_READY=0
 for i in $(seq 1 30); do
-    if nc -z -w5 "$HEAD_IP" 6379 &>/dev/null; then
+    HEAD_IP=$(resolve_head)
+    if [[ -n "$HEAD_IP" ]] && nc -z -w5 "$HEAD_IP" 6379 &>/dev/null; then
         echo "$(date) -- Network ready on attempt $i, head node reachable" >> "$LOG_FILE"
         NETWORK_READY=1
         break
@@ -45,10 +54,10 @@ source ~/venvs/ray/bin/activate
 ray stop --force 2>/dev/null || true
 sleep 2
 
-# Detect worker Tailscale IP (preferred) with fallback to route-based detection
-WORKER_IP=$(tailscale ip -4 2>/dev/null || ip route get 8.8.8.8 2>/dev/null | awk '{print $7; exit}')
+# Detect worker LAN IP (10.x, skipping WSL's 10.255.x loopback); never Tailscale
+WORKER_IP=$(ip -4 -o addr show scope global | awk '{split($4,a,"/"); if (a[1] ~ /^10\./ && a[1] !~ /^10\.255\./) {print a[1]; exit}}')
 echo "$(date) -- Worker IP: $WORKER_IP" >> "$LOG_FILE"
-echo "$(date) -- Joining Ray cluster at $HEAD_IP:6379" >> "$LOG_FILE"
+echo "$(date) -- Joining Ray cluster at $HEAD_HOST ($HEAD_IP):6379" >> "$LOG_FILE"
 
 # Join the cluster
 ray start \
