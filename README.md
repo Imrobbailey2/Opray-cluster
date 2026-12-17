@@ -6,7 +6,8 @@ Distributed GPU compute cluster for LLM inference, rendering, ML training, and c
 
 ## Cluster Nodes
 
-Network: UF LAN only (10.242.22.0/23). Don't mix LAN and Tailscale addresses.
+Network: UF LAN only (10.242.22.0/23). **Tailscale is not used**: no script installs it or
+uses a `100.x` address, and LAN and Tailscale addresses must never be mixed.
 The head is found by DNS name, **`IF-CALS-J3XGWM3.ad.ufl.edu`**, because DHCP
 moves LAN IPs around (it changed every address in the cluster between Nov and Dec 2026).
 
@@ -58,7 +59,7 @@ This works on any Windows 11 machine with no prerequisites — no WSL2, no git, 
 The script above handles this step automatically. It:
 
 - Configures WSL2 mirrored networking
-- Opens the required Ray ports in Windows Defender Firewall (Domain profile)
+- Opens the required Ray ports in Windows Defender Firewall (all profiles)
 
 Without this step, the GCS health check from the head node will be blocked on port 20001 and the worker raylet will self-terminate after approximately 30–45 seconds.
 
@@ -91,8 +92,12 @@ Clone this repo and run the provisioning script:
 
 ```bash
 git clone https://github.com/Imrobbailey2/Opray-cluster.git
-bash Opray-cluster/provision-ray-worker.sh IF-CALS-J3XGWM3.ad.ufl.edu
+bash Opray-cluster/provision-ray-worker.sh      # head defaults to IF-CALS-J3XGWM3.ad.ufl.edu
 ```
+
+It installs Python 3.12.13, Ray 2.58.0 and PyTorch into `~/venvs/ray`, copies
+`ray-worker-join.sh` to `~/scripts/`, and installs and enables `ray-worker.service`.
+It refuses to run on the head node.
 
 The provisioning script is **idempotent** — safe to run multiple times on the same machine. It detects what is already installed and skips those steps. On a fresh machine expect 5–10 minutes for Python compilation.
 
@@ -100,22 +105,21 @@ The provisioning script is **idempotent** — safe to run multiple times on the 
 
 ### Step 3 — Join the Cluster (systemd service)
 
-Workers run Ray as `ray-worker.service`, which calls `ray-worker-join.sh`. The script
-resolves the head's name and this node's own 10.x address each time it starts, so the unit
-never holds an IP:
+`ray-worker.service` runs `~/scripts/ray-worker-join.sh`, which resolves the head's name
+and this node's own 10.x address each time it starts, so the unit never holds an IP:
 
 ```bash
-pip install -U "ray[default]==2.58.0"        # inside ~/venvs/ray
-sudo systemctl edit --full ray-worker
-#   ExecStart=/home/<user>/Opray-cluster/ray-worker-join.sh
-#   (remove any old --address / --node-ip-address lines)
 ray stop --force; rm -rf /tmp/ray
-sudo systemctl daemon-reload && sudo systemctl restart ray-worker
-journalctl -u ray-worker -n 20              # expect "ray-worker-join: head IF-CALS-J3XGWM3..."
+sudo systemctl restart ray-worker
+journalctl -u ray-worker -n 20     # expect "ray-worker-join: head IF-CALS-J3XGWM3..."
 ```
 
+**Workers set up before December 2026** (pinned IPs or Tailscale in their unit): `git pull`
+the repo and rerun `bash Opray-cluster/provision-ray-worker.sh`. It upgrades Ray to 2.58.0
+and rewrites the unit to use the join script. Then run the three commands above.
+
 If the worker's DNS can't resolve `*.ad.ufl.edu` (see *WSL2 DNS resolution failure* below),
-set the head IP for now with `Environment=RAY_HEAD_HOST=<10.x IP>` in the unit.
+pass the head's IP instead: `bash Opray-cluster/provision-ray-worker.sh <head 10.x IP>`.
 
 For a one-off manual join you can still run `RAY_HEAD_IP=<HEAD_IP> ~/scripts/ray-worker-start.sh`.
 
@@ -127,15 +131,33 @@ The worker should appear in the dashboard within 30 seconds and remain connected
 
 ### Starting the Head Node (run once per WSL2 session)
 
-The head isn't a service, so it stops on reboot or `wsl --shutdown`. Restart it with:
+The head isn't a service, so it stops on reboot or `wsl --shutdown`. WSL also stops the
+distro once no WSL session is open, so start the head from a terminal that stays open:
 
 ```bash
-~/scripts/ray-head-start.sh      # activates ~/venvs/ray itself
+~/scripts/ray-head-start.sh                    # activates ~/venvs/ray itself
+OPRAY_METRICS=1 ~/scripts/ray-head-start.sh    # also launch Prometheus + Grafana (needs sudo)
 ```
 
-On J3XGWM3, two systemd units are **disabled on purpose**. Leave them disabled:
-- `ray-worker.service`: old Opray worker config (Tailscale-era).
-- `ray-head.service`: **MediaVault**, a separate workload using `~/ray-head/.venv`. Don't touch it.
+`~/scripts/ray-head-start.sh` is a copy of `ray-head-start.sh` from this repo. After pulling
+changes: `cp ray-head-start.sh ~/scripts/`.
+
+### MediaVault is separate
+
+J3XGWM3 also hosts **MediaVault**, an unrelated Ray workload. Opray and MediaVault share
+nothing:
+
+| | Opray | MediaVault |
+|---|---|---|
+| Venv | `~/venvs/ray` | `~/ray-head/.venv` |
+| How it starts | `~/scripts/ray-head-start.sh` | `ray-head.service` (disabled) |
+| In this repo | Yes | No |
+
+- Nothing in this repo reads, starts, stops or edits `ray-head.service` or `~/ray-head/`.
+- `ray-head-start.sh` refuses to run unless `ray` comes from `~/venvs/ray`, and refuses to start
+  if port 6379 is already taken (for example by MediaVault), so the two heads can't collide.
+- `provision-ray-worker.sh` refuses to run on the head, so it can't overwrite J3XGWM3's own
+  `ray-worker.service`. That old Tailscale-era unit is **disabled on purpose**; leave it disabled.
 
 ---
 
@@ -161,12 +183,21 @@ If `hostname -I` returns a `172.x.x.x` address, WSL2 is in NAT mode. Workers in 
 WSL2 does not expose cgroup memory information correctly. Ray's memory monitor logs warnings about negative memory values and can block the raylet's main thread long enough to fail health checks. This is resolved by setting `memory_monitor_refresh_ms` to `0` in the head node `--system-config`, which is already included in `ray-head-start.sh`. The setting propagates automatically to all workers.
 
 ### EOL Ubuntu releases
-Ubuntu versions past end-of-life (e.g., Resolute) have their package repositories removed from `archive.ubuntu.com`. Running `apt-get update` will fail with "no longer has a Release file". The provisioning script detects this automatically and switches to `old-releases.ubuntu.com`.
+Ubuntu versions past end-of-life (e.g., Resolute) have their package repositories removed from `archive.ubuntu.com`. Running `apt-get update` will fail with "no longer has a Release file". The provisioning script does **not** fix this; point apt at the archive first, then rerun it:
+
+```bash
+sudo sed -i -E 's#(archive|security)\.ubuntu\.com#old-releases.ubuntu.com#g' /etc/apt/sources.list /etc/apt/sources.list.d/*.sources 2>/dev/null
+sudo apt-get update
+```
 
 ### WSL2 DNS resolution failure
-Some WSL2 configurations fail to resolve hostnames (`Temporary failure resolving 'archive.ubuntu.com'`). The provisioning script detects this before running any apt operations and automatically fixes `/etc/resolv.conf` by setting nameservers to `8.8.8.8` and `8.8.4.4`.
+Some WSL2 configurations fail to resolve hostnames (`Temporary failure resolving 'archive.ubuntu.com'`). The provisioning script does **not** change DNS. Don't fix this by pointing `/etc/resolv.conf` at public DNS such as `8.8.8.8`: public DNS can't resolve UF names like `IF-CALS-J3XGWM3.ad.ufl.edu`, so the worker would lose the head. Instead, enable `dnsTunneling=true` under `[wsl2]` in `%USERPROFILE%\.wslconfig` (the head uses it), run `wsl --shutdown`, and check:
 
-**Side effect:** public DNS can't resolve UF names like `IF-CALS-J3XGWM3.ad.ufl.edu`, so a worker with that fix can't find the head by name. Check with `getent ahostsv4 IF-CALS-J3XGWM3.ad.ufl.edu`. If it returns nothing, either restore UF DNS in `/etc/resolv.conf` or set `RAY_HEAD_HOST=<head 10.x IP>` in the worker unit.
+```bash
+getent ahostsv4 IF-CALS-J3XGWM3.ad.ufl.edu     # must print a 10.x address
+```
+
+If it still returns nothing, provision with the head's 10.x IP instead of its name (see Step 3).
 
 ### Head IP changed (DHCP)
 LAN addresses aren't reserved. If workers can't connect, the head's IP has probably moved. Workers using `ray-worker-join.sh` pick up the new IP on their next restart (`sudo systemctl restart ray-worker`). DNS also returns link-local `169.254.x` / `fe80::` records for the head; the scripts filter those out and use only the 10.x address.

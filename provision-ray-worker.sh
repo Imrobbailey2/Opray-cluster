@@ -1,20 +1,26 @@
 #!/bin/bash
 # ============================================================
 # Ray Worker Node Provisioning Script
-# Provisions any Ubuntu/Debian WSL2 machine as a Ray worker
-# Usage: bash provision-ray-worker.sh
+# Provisions any Ubuntu/Debian WSL2 machine as a Ray worker.
+# LAN only: the head is found by DNS name, never by Tailscale.
+# Usage: bash provision-ray-worker.sh [HEAD_HOST]
+#   HEAD_HOST defaults to IF-CALS-J3XGWM3.ad.ufl.edu
+#   (a 10.x IP also works if this machine can't resolve UF names)
+# Run from a clone of the repo: it installs ray-worker-join.sh
+# next to it into ~/scripts.
 # ============================================================
 
 set -e
 
 # ── Configuration ────────────────────────────────────────────
-HEAD_TAILSCALE_IP="100.117.146.7"   # firstfolk-v2 Tailscale IP (permanent)
+HEAD_HOST="${1:-IF-CALS-J3XGWM3.ad.ufl.edu}"
 HEAD_PORT="6379"
 PYTHON_VERSION="3.12.13"
-RAY_VERSION="2.55.1"
+RAY_VERSION="2.58.0"
 VENV_PATH="$HOME/venvs/ray"
 SCRIPTS_PATH="$HOME/scripts"
 CUDA_VERSION="cu124"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Colors ───────────────────────────────────────────────────
 GREEN='\033[0;32m'
@@ -30,7 +36,17 @@ step() { echo -e "\n${YELLOW}--- $1 ---${NC}"; }
 # ── Step 1: System check ─────────────────────────────────────
 step "1/9 System Check"
 
-log "Head node target: $HEAD_TAILSCALE_IP:$HEAD_PORT (Tailscale)"
+log "Head node target: $HEAD_HOST:$HEAD_PORT (LAN)"
+
+# Never provision the head as a worker: J3XGWM3 keeps its own ray-worker.service
+# disabled on purpose, and MediaVault's ray-head.service must not be touched.
+if [[ "${HEAD_HOST%%.*}" =~ ^[A-Za-z] ]] && [[ "$(hostname | tr a-z A-Z)" == "$(echo "${HEAD_HOST%%.*}" | tr a-z A-Z)" ]]; then
+    fail "This machine is the head ($HEAD_HOST). Don't run worker provisioning here."
+fi
+
+if [[ ! -f "$REPO_DIR/ray-worker-join.sh" ]]; then
+    fail "ray-worker-join.sh not found next to this script. Run it from a clone of the Opray-cluster repo."
+fi
 
 if ! nvidia-smi &>/dev/null; then
     fail "nvidia-smi failed. Update your Windows NVIDIA driver before provisioning."
@@ -51,40 +67,25 @@ sudo apt-get install -y -qq \
     liblzma-dev git netcat-openbsd 2>/dev/null
 log "System dependencies installed"
 
-# ── Step 3: Tailscale ─────────────────────────────────────────
-step "3/9 Tailscale"
+# ── Step 3: LAN network ──────────────────────────────────────
+step "3/9 LAN Network"
 
-if command -v tailscale &>/dev/null; then
-    log "Tailscale already installed -- skipping install"
-else
-    log "Installing Tailscale..."
-    curl -fsSL https://tailscale.com/install.sh | sh
-    log "Tailscale installed"
+# This node's LAN address (10.x, skipping WSL's 10.255.x loopback)
+WORKER_IP=$(ip -4 -o addr show scope global | awk '{split($4,a,"/"); if (a[1] ~ /^10\./ && a[1] !~ /^10\.255\./) {print a[1]; exit}}')
+if [[ -z "$WORKER_IP" ]]; then
+    fail "No 10.x LAN address. Check WSL2 mirrored networking (run provision-ray-worker-windows.ps1, then wsl --shutdown)."
 fi
+log "Worker LAN IP: $WORKER_IP"
 
-# Bring up Tailscale with WSL2-safe flags
-TAILSCALE_STATUS=$(tailscale status 2>/dev/null | head -1 || echo "")
-if echo "$TAILSCALE_STATUS" | grep -q "Logged out\|not logged in\|NeedsLogin\|^$"; then
-    log "Authenticating Tailscale -- follow the URL below:"
-    sudo tailscale up --accept-routes --netfilter-mode=off
+# Head's LAN address via DNS (DNS may also return link-local records; keep 10.x)
+HEAD_IP=$(getent ahostsv4 "$HEAD_HOST" | awk '$1 ~ /^10\./ {print $1; exit}')
+if [[ -z "$HEAD_IP" ]]; then
+    warn "Can't resolve $HEAD_HOST to a 10.x address. If /etc/resolv.conf points at public DNS"
+    warn "(e.g. 8.8.8.8), UF names won't resolve: restore UF DNS, or rerun with the head's 10.x IP."
+elif nc -z -w5 "$HEAD_IP" "$HEAD_PORT" 2>/dev/null; then
+    log "Head node reachable at $HEAD_HOST ($HEAD_IP:$HEAD_PORT)"
 else
-    # Ensure netfilter-mode=off is set even if already authenticated
-    sudo tailscale up --accept-routes --netfilter-mode=off --reset 2>/dev/null || true
-    log "Tailscale already authenticated"
-fi
-
-# Detect Tailscale IP
-WORKER_TAILSCALE_IP=$(tailscale ip -4 2>/dev/null | head -1)
-if [[ -z "$WORKER_TAILSCALE_IP" ]]; then
-    fail "Could not detect Tailscale IP. Ensure this device is authenticated to the Imrobbailey2 tailnet."
-fi
-log "Worker Tailscale IP: $WORKER_TAILSCALE_IP"
-
-# Verify connectivity to head node via Tailscale
-if nc -z -w5 "$HEAD_TAILSCALE_IP" "$HEAD_PORT" 2>/dev/null; then
-    log "Head node reachable at $HEAD_TAILSCALE_IP:$HEAD_PORT"
-else
-    warn "Cannot reach head node at $HEAD_TAILSCALE_IP:$HEAD_PORT -- ensure Ray is running on firstfolk-v2 before starting worker"
+    warn "Cannot reach $HEAD_HOST ($HEAD_IP:$HEAD_PORT). Start the head before starting this worker."
 fi
 
 # ── Step 4: pyenv ─────────────────────────────────────────────
@@ -176,27 +177,24 @@ step "8/9 Systemd Worker Service"
 
 SERVICE_FILE="/etc/systemd/system/ray-worker.service"
 
+# The service calls ray-worker-join.sh, which resolves the head and this
+# node's IP each time it starts, so DHCP changes need no edit here.
+mkdir -p "$SCRIPTS_PATH"
+install -m 755 "$REPO_DIR/ray-worker-join.sh" "$SCRIPTS_PATH/ray-worker-join.sh"
+log "Installed $SCRIPTS_PATH/ray-worker-join.sh"
+
 sudo tee "$SERVICE_FILE" > /dev/null << SERVICEEOF
 [Unit]
 Description=Ray Worker Node for Opray-Cluster
-After=network-online.target tailscaled.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=$USER
 WorkingDirectory=$HOME
-ExecStart=/bin/bash -c 'source $VENV_PATH/bin/activate && \\
-  ray start \\
-    --address=$HEAD_TAILSCALE_IP:$HEAD_PORT \\
-    --node-ip-address=$WORKER_TAILSCALE_IP \\
-    --node-manager-port=20001 \\
-    --object-manager-port=10002 \\
-    --min-worker-port=20002 \\
-    --max-worker-port=20100 \\
-    --num-gpus=1 \\
-    --disable-usage-stats \\
-    --block'
+Environment=RAY_HEAD_HOST=$HEAD_HOST
+ExecStart=$SCRIPTS_PATH/ray-worker-join.sh
 Restart=always
 RestartSec=30
 Environment=RAY_DISABLE_MEMORY_MONITOR=1
@@ -212,8 +210,8 @@ SERVICEEOF
 sudo systemctl daemon-reload
 sudo systemctl enable ray-worker.service
 log "ray-worker.service installed and enabled"
-log "  Head:   $HEAD_TAILSCALE_IP:$HEAD_PORT"
-log "  Worker: $WORKER_TAILSCALE_IP"
+log "  Head:   $HEAD_HOST:$HEAD_PORT"
+log "  Worker: $WORKER_IP"
 
 # ── Step 9: Shell Environment ─────────────────────────────────
 step "9/9 Shell Environment"
@@ -247,13 +245,14 @@ echo -e "${GREEN}   Provisioning Complete                        ${NC}"
 echo -e "${GREEN}================================================${NC}"
 echo ""
 echo "  GPU:            $GPU_NAME ($GPU_VRAM)"
-echo "  Tailscale IP:   $WORKER_TAILSCALE_IP"
-echo "  Head Node:      $HEAD_TAILSCALE_IP:$HEAD_PORT"
+echo "  Worker LAN IP:  $WORKER_IP"
+echo "  Head Node:      $HEAD_HOST:$HEAD_PORT"
 echo "  Python:         $PYTHON_VERSION"
 echo "  Ray:            $RAY_VERSION"
 echo ""
 echo "  To start the worker now:"
-echo "    sudo systemctl start ray-worker.service"
+echo "    ray stop --force; rm -rf /tmp/ray"
+echo "    sudo systemctl restart ray-worker.service"
 echo ""
 echo "  To check worker status:"
 echo "    sudo systemctl status ray-worker.service"

@@ -60,7 +60,7 @@ kernelCommandLine=systemd.unified_cgroup_hierarchy=1
 
 Write-Host "  OK  .wslconfig written to $env:USERPROFILE\.wslconfig" -ForegroundColor Green
 Write-Host "  OK  memory=$WSL2MemoryGB, processors=$WSL2Processors" -ForegroundColor Green
-Write-Host "  OK  networkingMode=mirrored (Tailscale-compatible)" -ForegroundColor Green
+Write-Host "  OK  networkingMode=mirrored (WSL2 shares the Windows LAN IP)" -ForegroundColor Green
 
 # -- 4/5 Windows Firewall Rules --------------------------------
 Write-Host ""
@@ -233,10 +233,9 @@ Write-Host "  Firewall:  Ray ports open (All profiles)" -ForegroundColor White
 Write-Host "  Tasks:     RayWorkerBoot, RayWorkerNotify, RayWorkerResume" -ForegroundColor White
 Write-Host ""
 Write-Host "  Next steps:" -ForegroundColor Yellow
-Write-Host "    1. Install Tailscale (Windows app) and authenticate to Imrobbailey2@ account" -ForegroundColor White
-Write-Host "    2. Restart WSL2:" -ForegroundColor White
+Write-Host "    1. Restart WSL2:" -ForegroundColor White
 Write-Host "       wsl --shutdown" -ForegroundColor Gray
-Write-Host "    3. Open Ubuntu and run:" -ForegroundColor White
+Write-Host "    2. Open Ubuntu and run (LAN only; no Tailscale needed):" -ForegroundColor White
 Write-Host "       git clone https://github.com/Imrobbailey2/Opray-cluster.git" -ForegroundColor Gray
 Write-Host "       bash Opray-cluster/provision-ray-worker.sh" -ForegroundColor Gray
 Write-Host ""
